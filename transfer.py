@@ -451,7 +451,22 @@ async def transfer_process(
     log_channel=None,
     topic_id=None,
     dest_topic_id=None,
+    message_iter=None,
+    status_message=None,
+    sub_run: bool = False,
+    progress_cb=None,
 ):
+    """
+    Copy messages from source_id to dest_id.
+
+    Group-clone support (all optional, defaults keep the classic /clone behaviour):
+      message_iter    async iterator of messages that replaces the range scan
+      status_message  an existing progress message to reuse
+      sub_run         True when called once per topic by group_clone: no preflight,
+                      no final summary, no session clean-up, returns a stats dict
+      progress_cb     async callback(message_id) fired after each message is handled
+    """
+    stats = {'success': 0, 'size': 0, 'skipped': 0, 'reason': 'done', 'error': ''}
     session_data = config.active_sessions.get(session_id, {})
     settings     = session_data.get('settings', {})
     user_id      = session_data.get('user_id')
@@ -467,20 +482,22 @@ async def transfer_process(
             return await event.respond(text, reply_markup=reply_markup)
         return await event.reply(text, reply_markup=reply_markup)
 
-    status_message = await _event_respond(
-        f"🔍 **Checking permissions…**\n"
-        f"⚡ Mode: {mode_text}\n"
-        f"📍 Source: `{source_id}` → Dest: `{dest_id}`",
-        reply_markup=get_progress_keyboard()
-    )
+    if status_message is None:
+        status_message = await _event_respond(
+            f"🔍 **Checking permissions…**\n"
+            f"⚡ Mode: {mode_text}\n"
+            f"📍 Source: `{source_id}` → Dest: `{dest_id}`",
+            reply_markup=get_progress_keyboard()
+        )
     session_data['task_object'] = asyncio.current_task()
 
-    # ── STEP 0: Preflight ─────────────────────────────────────────────────────
-    preflight_ok, preflight_err = await _preflight_check(bot_client, dest_id)
-    if not preflight_ok:
-        await safe_edit_message(status_message, preflight_err)
-        config.active_sessions.pop(session_id, None)
-        return
+    # ── STEP 0: Preflight (group_clone has already done it once) ──────────────
+    if not sub_run:
+        preflight_ok, preflight_err = await _preflight_check(bot_client, dest_id)
+        if not preflight_ok:
+            await safe_edit_message(status_message, preflight_err)
+            config.active_sessions.pop(session_id, None)
+            return
 
     # ── STEP 0b: PTB Bot singleton ────────────────────────────────────────────
     try:
@@ -504,13 +521,14 @@ async def transfer_process(
             custom_thumb_path = None
 
     thumb_note = " | 🖼️ Custom Thumb" if custom_thumb_path else ""
-    await safe_edit_message(
-        status_message,
-        f"🚀 **Starting Transfer…**\n"
-        f"⚡ Mode: {mode_text}{thumb_note}\n"
-        f"📍 Source: `{source_id}` → Dest: `{dest_id}`",
-        reply_markup=get_progress_keyboard()
-    )
+    if not sub_run:
+        await safe_edit_message(
+            status_message,
+            f"🚀 **Starting Transfer…**\n"
+            f"⚡ Mode: {mode_text}{thumb_note}\n"
+            f"📍 Source: `{source_id}` → Dest: `{dest_id}`",
+            reply_markup=get_progress_keyboard()
+        )
 
     # ── State vars ────────────────────────────────────────────────────────────
     total_success      = 0
@@ -534,443 +552,4 @@ async def transfer_process(
     def _progress_text(title: str, extra: str = "") -> str:
         ram_used  = session_data.get('ram_used',  0)
         ram_total = session_data.get('ram_total', 0)
-        ram_line  = _ram_bar(ram_used, ram_total)
-        return f"{title}\n{ram_line}{extra}".strip()
-
-    # ── MAIN LOOP ─────────────────────────────────────────────────────────────
-    try:
-        await safe_edit_message(status_message, "🔍 **Scanning messages…**",
-                                reply_markup=get_progress_keyboard())
-
-        async for message in robust_iter_messages(
-            user_client, source_id, start_msg, end_msg, topic_id
-        ):
-            if message.id > last_seen_id + 1:
-                deleted_msgs += message.id - last_seen_id - 1
-            last_seen_id = message.id
-            idx         += 1
-
-            if await _should_stop():
-                await safe_edit_message(
-                    status_message,
-                    _progress_text("🚫 **Stopped by user/admin.**")
-                )
-                break
-
-            # Skip service messages
-            if getattr(message, 'service', None) or getattr(message, 'action', None):
-                continue
-
-            if consecutive_errors >= 5:
-                await safe_edit_message(
-                    status_message,
-                    _progress_text(
-                        "❌ **Stopped: 5 consecutive upload failures.**\n"
-                        "Check destination channel permissions / bot admin status."
-                    )
-                )
-                break
-
-            # ── Inter-file pacing ─────────────────────────────────────────
-            await asyncio.sleep(config.SLEEP_BETWEEN_FILES)
-            if idx % 10 == 0:
-                await asyncio.sleep(config.SLEEP_EVERY_10)
-
-            # ── Periodic connection health check ──────────────────────────
-            if idx % 50 == 0:
-                if not user_client.is_connected:
-                    try: await user_client.start()
-                    except Exception as hc_err:
-                        config.logger.warning(f"user_client health-check failed: {hc_err}")
-                if not bot_client.is_connected:
-                    try: await bot_client.start()
-                    except Exception as hc_err:
-                        config.logger.warning(f"bot_client health-check failed: {hc_err}")
-
-            sent_message = None
-            success      = False
-            temp_path    = None
-            thumb_path   = None
-
-            try:
-                # ══ TEXT / WEB-PAGE ═══════════════════════════════════════
-                has_web_page = getattr(message, 'web_page', None) or getattr(message, 'web_page_preview', None)
-                if has_web_page or not getattr(message, 'media', None):
-                    if message.text or message.caption:
-                        modified_text = apply_caption_manipulations(message, settings)
-                        sent_message  = await bot_client.send_message(
-                            dest_id, modified_text,
-                            message_thread_id=dest_topic_id,
-                            parse_mode=ParseMode.HTML,
-                        )
-                        total_success += 1
-                        if log_channel:
-                            try:
-                                await bot_client.send_message(
-                                    log_channel,
-                                    f"📝 **Log**\n{modified_text[:80]}"
-                                )
-                            except Exception:
-                                pass
-                    continue
-
-                # ══ SPECIAL MEDIA (polls, geo, contacts, dice…) ═══════════
-                if is_special_media(message):
-                    try:
-                        sent_message = await user_client.copy_message(
-                            chat_id=dest_id,
-                            from_chat_id=source_id,
-                            message_id=message.id,
-                            message_thread_id=dest_topic_id,
-                        )
-                        total_success += 1
-                    except Exception as sm_e:
-                        config.logger.error(f"Special media failed: {sm_e}")
-                    continue
-
-                # ══ FILE INFO ═════════════════════════════════════════════
-                file_name, mime_type, is_video_mode = get_target_info(message)
-                if not file_name:
-                    config.logger.warning(f"Msg {message.id}: cannot derive filename — skipping")
-                    total_skipped += 1
-                    continue
-
-                file_name        = sanitize_filename(apply_filename_manipulations(file_name, settings))
-                modified_caption = apply_caption_manipulations(message, settings)
-                file_size        = get_media_file_size(message)
-
-                is_photo = bool(message.photo and not message.document)
-                is_image = (not is_photo) and ("image" in (mime_type or ""))
-                is_audio = bool(
-                    message.audio or message.voice or
-                    "audio" in (mime_type or "") or "voice" in (mime_type or "")
-                )
-
-                # ── Extract media metadata EARLY (used by both PTB and disk paths)
-                media_duration = 0
-                media_width    = 0
-                media_height   = 0
-                if is_video_mode and message.video:
-                    media_duration = getattr(message.video, 'duration', 0) or 0
-                    media_width    = getattr(message.video, 'width',    0) or 0
-                    media_height   = getattr(message.video, 'height',   0) or 0
-                elif message.video_note:
-                    media_duration = getattr(message.video_note, 'duration', 0) or 0
-                elif is_audio:
-                    if message.audio:
-                        media_duration = getattr(message.audio, 'duration', 0) or 0
-                    elif message.voice:
-                        media_duration = getattr(message.voice, 'duration', 0) or 0
-
-                start_time = time.time()
-
-                # ══ PATH A: Photo / Image ═════════════════════════════════
-                if (is_photo or is_image):
-                    try:
-                        data_io = await user_client.download_media(message, in_memory=True)
-                        data    = bytes(data_io.getvalue())
-
-                        if ptb_bot:
-                            ptb_msg_id = await _ptb_send_media(
-                                ptb_bot, dest_id, data, file_name,
-                                'image/jpeg', modified_caption, dest_topic_id,
-                                is_photo=True, is_video=False, is_audio=False,
-                            )
-                            if ptb_msg_id:
-                                success      = True
-                                sent_message = ptb_msg_id
-
-                        if not success:
-                            bio      = BytesIO(data)
-                            bio.name = file_name
-                            sent_message = await bot_client.send_photo(
-                                chat_id=dest_id,
-                                photo=bio,
-                                caption=modified_caption,
-                                message_thread_id=dest_topic_id,
-                                parse_mode=ParseMode.HTML,
-                            )
-                            success = True
-
-                    except PermissionError:
-                        raise
-                    except Exception as img_e:
-                        config.logger.error(f"Image send failed: {img_e}")
-
-                # ══ PATH B: Non-image files (videos, docs, audio…) ════════
-                elif not (is_photo or is_image):
-                    progress_tracker = TransferProgress(
-                        file_name, file_size, status_message, session_data,
-                        msg_id=message.id,
-                    )
-
-                    # ── PTB path: < 45 MB ──────────────────────────────────
-                    if ptb_bot and 0 < file_size < config.PTB_SMALL_FILE_LIMIT:
-                        try:
-                            data_io = await user_client.download_media(
-                                message,
-                                in_memory=True,
-                                progress=progress_tracker.download_cb,
-                            )
-                            data = bytes(data_io.getvalue())
-
-                            ptb_msg_id = await _ptb_send_media(
-                                ptb_bot, dest_id, data, file_name, mime_type or '',
-                                modified_caption, dest_topic_id,
-                                is_photo=False,
-                                is_video=is_video_mode,
-                                is_audio=is_audio,
-                                custom_thumb_path=custom_thumb_path if is_video_mode else None,
-                                duration=media_duration,
-                                width=media_width,
-                                height=media_height,
-                            )
-                            if ptb_msg_id:
-                                success      = True
-                                sent_message = ptb_msg_id
-
-                        except PermissionError:
-                            raise
-                        except Exception as ptb_e:
-                            config.logger.warning(
-                                f"PTB path failed for {file_name} ({ptb_e}) "
-                                f"— falling back to bot_client disk upload"
-                            )
-
-                    # ── bot_client disk path: ≥ 45 MB or PTB failed ────────
-                    if not success:
-                        temp_path = f"/tmp/tf_{user_id}_{message.id}_{int(time.time())}"
-
-                        # Download video's own thumbnail (custom_thumb takes priority if set)
-                        if is_video_mode and message.video and not custom_thumb_path:
-                            try:
-                                if message.video.thumbs:
-                                    thumb_data_io = await user_client.download_media(
-                                        message.video.thumbs[-1].file_id,
-                                        in_memory=True,
-                                    )
-                                    thumb_path = f"/tmp/thumb_{message.id}.jpg"
-                                    with open(thumb_path, 'wb') as tf:
-                                        tf.write(bytes(thumb_data_io.getvalue()))
-                            except Exception:
-                                thumb_path = None
-
-                        # custom_thumb overrides the video's own thumbnail
-                        effective_thumb = custom_thumb_path or thumb_path
-
-                        if file_size > SPLIT_THRESHOLD:
-                            # ── Split upload for very large files ─────────
-                            config.logger.info(
-                                f"✂️ File {file_name} ({human_readable_size(file_size)}) "
-                                f"exceeds {human_readable_size(SPLIT_THRESHOLD)} — splitting"
-                            )
-                            downloaded = await user_client.download_media(
-                                message,
-                                file_name=temp_path,
-                                progress=progress_tracker.download_cb,
-                            )
-                            if not downloaded or not os.path.exists(str(downloaded)):
-                                raise RuntimeError("download_media returned empty path")
-
-                            actual_size = os.path.getsize(str(downloaded))
-                            parts       = math.ceil(actual_size / SPLIT_THRESHOLD)
-                            config.logger.info(f"✂️ Splitting into {parts} parts")
-
-                            all_parts_ok = True
-                            with open(str(downloaded), 'rb') as full_file:
-                                for i in range(parts):
-                                    if await _should_stop():
-                                        all_parts_ok = False
-                                        break
-                                    part_num  = i + 1
-                                    part_name = (
-                                        f"{os.path.splitext(file_name)[0]}"
-                                        f".part{part_num:03d}"
-                                        f"{os.path.splitext(file_name)[1]}"
-                                    )
-                                    part_path = f"/tmp/tf_part_{user_id}_{message.id}_{i}"
-                                    part_data = full_file.read(SPLIT_THRESHOLD)
-                                    with open(part_path, 'wb') as pf:
-                                        pf.write(part_data)
-
-                                    part_cap = f"{modified_caption}\n\n(Part {part_num}/{parts})"
-                                    part_tracker = TransferProgress(
-                                        part_name, len(part_data),
-                                        status_message, session_data,
-                                        msg_id=message.id,
-                                    )
-                                    part_ok, _ = await _bot_disk_upload(
-                                        bot_client, dest_id,
-                                        part_path, part_name, len(part_data),
-                                        part_cap,
-                                        is_video=False, is_audio=False,
-                                        thumb_path=None,
-                                        dest_topic_id=dest_topic_id,
-                                        progress_tracker=part_tracker,
-                                    )
-                                    try: os.remove(part_path)
-                                    except Exception: pass
-
-                                    if not part_ok:
-                                        all_parts_ok = False
-                                        break
-
-                            try: os.remove(str(downloaded))
-                            except Exception: pass
-                            temp_path = None
-
-                            if all_parts_ok:
-                                success      = True
-                                sent_message = True
-
-                        else:
-                            # ── Normal disk download → upload ──────────────
-                            downloaded = await user_client.download_media(
-                                message,
-                                file_name=temp_path,
-                                progress=progress_tracker.download_cb,
-                            )
-                            if not downloaded or not os.path.exists(str(downloaded)):
-                                raise RuntimeError("download_media returned empty path")
-                            temp_path = str(downloaded)
-
-                            progress_tracker.reset_for_upload()
-
-                            ok, sent_message = await _bot_disk_upload(
-                                bot_client, dest_id,
-                                temp_path, file_name, file_size,
-                                modified_caption,
-                                is_video=is_video_mode,
-                                is_audio=is_audio,
-                                thumb_path=effective_thumb,
-                                dest_topic_id=dest_topic_id,
-                                progress_tracker=progress_tracker,
-                                duration=media_duration,
-                                width=media_width,
-                                height=media_height,
-                            )
-                            success = ok
-
-                # ══ OUTCOME ══════════════════════════════════════════════
-                if success:
-                    total_success      += 1
-                    consecutive_errors  = 0
-                    elapsed             = time.time() - start_time
-                    speed               = file_size / elapsed / (1024 * 1024) if elapsed > 0 else 0
-                    total_size         += file_size
-
-                    if log_channel and sent_message:
-                        await log_transfer(
-                            bot_client, log_channel, sent_message,
-                            session_id, dest_id, file_name
-                        )
-
-                    # Save checkpoint periodically
-                    if user_id and total_success % CHECKPOINT_INTERVAL == 0:
-                        try:
-                            await db.save_transfer_checkpoint(user_id, {
-                                'source_id':     str(source_id),
-                                'dest_id':       str(dest_id),
-                                'current_msg':   last_seen_id,
-                                'end_msg':       end_msg,
-                                'settings':      settings,
-                                'topic_id':      topic_id,
-                                'dest_topic_id': dest_topic_id,
-                                'log_channel':   log_channel,
-                            })
-                        except Exception as ckpt_err:
-                            config.logger.warning(f"Checkpoint save failed: {ckpt_err}")
-
-                else:
-                    config.logger.error(f"❌ All attempts failed: {file_name}")
-                    consecutive_errors += 1
-                    total_skipped      += 1
-                    await safe_edit_message(
-                        status_message,
-                        _progress_text(
-                            f"❌ **Failed:** `{file_name[:35]}`",
-                            f"\nSkipping… ({consecutive_errors}/5 consecutive failures)"
-                        ),
-                        reply_markup=get_progress_keyboard(),
-                    )
-
-            except PermissionError as perm_e:
-                await safe_edit_message(status_message, str(perm_e))
-                config.logger.error(f"Permission error — stopping: {perm_e}")
-                break
-
-            except asyncio.CancelledError:
-                raise
-
-            except MemoryError:
-                config.logger.error(f"💥 OOM on msg {message.id} — skipping")
-                total_skipped      += 1
-                consecutive_errors += 1
-                await asyncio.sleep(5)
-
-            except Exception as e:
-                config.logger.error(f"❌ Error on msg {message.id}: {e}", exc_info=True)
-                total_skipped      += 1
-                consecutive_errors += 1
-
-            finally:
-                # Always clean up per-file temp files
-                for p in [temp_path, thumb_path]:
-                    if p and os.path.exists(str(p)):
-                        try: os.remove(str(p))
-                        except Exception: pass
-
-        # ── POST-LOOP ─────────────────────────────────────────────────────────
-        if last_seen_id < end_msg and last_seen_id >= start_msg:
-            deleted_msgs += end_msg - last_seen_id
-
-        overall_time      = time.time() - overall_start
-        avg_speed         = total_size / overall_time / (1024 * 1024) if overall_time > 0 else 0
-        actually_complete = last_seen_id >= end_msg
-
-        header  = "🏁 **Transfer Complete!**" if actually_complete else "🏁 **Transfer Finished**"
-        summary = (
-            f"{header}\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"✅ Success:         `{total_success}`\n"
-        )
-        if deleted_msgs > 0:
-            summary += f"🗑️ Not Found:       `{deleted_msgs}` _(deleted/restricted)_\n"
-        summary += (
-            f"⏭️ Skipped:         `{total_skipped}`\n"
-            f"📦 Total Size:      `{human_readable_size(total_size)}`\n"
-            f"⚡ Avg Speed:       `{avg_speed:.1f} MB/s`\n"
-            f"⏱️ Time:            `{time_formatter(overall_time)}`"
-        )
-        await safe_edit_message(status_message, summary)
-
-        if actually_complete and user_id:
-            await db.clear_transfer_checkpoint(user_id)
-            config.logger.info(f"✅ Checkpoint cleared for user {user_id}")
-
-    except asyncio.CancelledError:
-        await safe_edit_message(
-            status_message,
-            "🚫 **Task Forcefully Revoked**\n💡 Use /clone to start a new transfer."
-        )
-
-    except Exception as e:
-        await safe_edit_message(
-            status_message,
-            f"💥 **Critical Error:**\n`{str(e)[:200]}`\n💡 Use /clone to start a new transfer."
-        )
-        config.logger.error(f"Transfer crashed: {e}", exc_info=True)
-
-    finally:
-        # Clean up the custom thumbnail temp file
-        if custom_thumb_path and os.path.exists(custom_thumb_path):
-            try: os.remove(custom_thumb_path)
-            except Exception: pass
-
-        config.active_sessions.pop(session_id, None)
-        if hasattr(session_manager, 'semaphore') and not task_id:
-            try:
-                await session_manager.stop_user_session(user_client)
-            except Exception:
-                pass
-        config.logger.info("✅ Transfer cleanup complete")
+        ram_line  = _ram_bar(ram_used, ram_t
