@@ -46,6 +46,7 @@ from pyrogram.errors import (
 import config
 import database as db
 from transfer import transfer_process
+from group_clone import group_transfer_process
 from session_manager import session_manager
 
 logging.basicConfig(
@@ -348,6 +349,7 @@ async def main(user_id: int, task_id: str):
         'step':          'running',
         'stop_flag':     False,
         'task_id':       task_id,
+        'chat_id':       chat_id,
         'dest_topic_id': dest_topic_id,
     }
 
@@ -355,19 +357,33 @@ async def main(user_id: int, task_id: str):
 
     # ── Run transfer ───────────────────────────────────────────────────────
     try:
-        await transfer_process(
-            event         = mock_event,
-            user_client   = user_client,
-            bot_client    = bot_client,
-            source_id     = task_data['source_id'],
-            dest_id       = dest_id,
-            start_msg     = task_data['start_msg'],
-            end_msg       = task_data['end_msg'],
-            session_id    = session_id,
-            log_channel   = task_data.get('log_channel'),
-            topic_id      = task_data.get('topic_id'),
-            dest_topic_id = dest_topic_id,
-        )
+        if task_data.get('mode') == 'group':
+            # Whole forum group, topic by topic (see group_clone.py)
+            await group_transfer_process(
+                event       = mock_event,
+                user_client = user_client,
+                bot_client  = bot_client,
+                source_id   = task_data['source_id'],
+                dest_id     = dest_id,
+                topics      = task_data['topics'],
+                session_id  = session_id,
+                log_channel = task_data.get('log_channel'),
+                resume      = task_data.get('resume_state'),
+            )
+        else:
+            await transfer_process(
+                event         = mock_event,
+                user_client   = user_client,
+                bot_client    = bot_client,
+                source_id     = task_data['source_id'],
+                dest_id       = dest_id,
+                start_msg     = task_data['start_msg'],
+                end_msg       = task_data['end_msg'],
+                session_id    = session_id,
+                log_channel   = task_data.get('log_channel'),
+                topic_id      = task_data.get('topic_id'),
+                dest_topic_id = dest_topic_id,
+            )
         await db.update_task_status(task_id, 'done')
         logger.info(f"✅ Transfer completed for user {user_id}")
 
