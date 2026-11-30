@@ -34,6 +34,7 @@ async def init_db():
         await db.users.create_index("user_id", unique=True)
         await db.config.create_index("key", unique=True)
         await db.checkpoints.create_index("user_id", unique=True)
+        await db.group_checkpoints.create_index("user_id", unique=True)
 
         # Dyno + Task indexes
         await db.dynos.create_index("user_id", unique=True)
@@ -265,6 +266,49 @@ async def clear_transfer_checkpoint(user_id):
         logger.info(f"🗑️ Checkpoint cleared for user {user_id}")
     except Exception as e:
         logger.error(f"Checkpoint clear error: {e}")
+
+
+# ── GROUP-CLONE CHECKPOINTS ───────────────────────────────────────────────────
+# Separate collection so a group clone never interferes with the classic /clone
+# checkpoint. Kept for 7 days.
+
+GROUP_CHECKPOINT_TTL = 7 * 86400
+
+
+async def save_group_checkpoint(user_id, data):
+    if db is None:
+        logger.warning("DB not initialized — group checkpoint not saved"); return
+    try:
+        await db.group_checkpoints.update_one(
+            {'user_id': user_id},
+            {'$set': {'user_id': user_id, 'data': data, 'updated_at': time.time()}},
+            upsert=True
+        )
+    except Exception as e:
+        logger.error(f"Group checkpoint save error: {e}")
+
+
+async def get_group_checkpoint(user_id):
+    if db is None: return None
+    try:
+        doc = await db.group_checkpoints.find_one({'user_id': user_id})
+        if not doc:
+            return None
+        if time.time() - doc.get('updated_at', 0) > GROUP_CHECKPOINT_TTL:
+            await db.group_checkpoints.delete_one({'user_id': user_id})
+            return None
+        return doc.get('data')
+    except Exception as e:
+        logger.error(f"Group checkpoint fetch error: {e}")
+        return None
+
+
+async def clear_group_checkpoint(user_id):
+    if db is None: return
+    try:
+        await db.group_checkpoints.delete_one({'user_id': user_id})
+    except Exception as e:
+        logger.error(f"Group checkpoint clear error: {e}")
 
 
 # ── DYNO TRACKING ─────────────────────────────────────────────────────────────
